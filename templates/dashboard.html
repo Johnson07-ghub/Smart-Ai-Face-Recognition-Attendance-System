@@ -66,99 +66,14 @@
 
 </div>
 
-<!-- CAMERA + RIGHT PANEL -->
-<div class="row mt-4">
-
-    <!-- CAMERA -->
-    <div class="col-lg-8">
-
-        <div class="glass-panel">
-
-            <div class="d-flex justify-content-between align-items-center mb-3">
-
-                <h4>
-                    🎥 Live Face Recognition
-                </h4>
-
-                <span class="badge bg-success px-3 py-2">
-                    LIVE
-                </span>
-
-            </div>
-
-            <img
-                src="{{ url_for('video') }}"
-                class="camera-feed">
-
-        </div>
-
-    </div>
-
-    <!-- RIGHT SIDE -->
-    <div class="col-lg-4">
-
-        <!-- DETECTED STUDENTS -->
-        <div class="glass-panel mb-4">
-
-            <h4 class="mb-3">
-                📋 Detected Students
-            </h4>
-
-            <div id="attendanceList"
-                 style="max-height:300px;overflow-y:auto;">
-            </div>
-
-        </div>
-
-        <!-- AI STATUS -->
-        <div class="glass-panel">
-
-            <h4 class="mb-3">
-                🧠 AI System Status
-            </h4>
-
-            <a href="/reset_unknown"
-               class="btn btn-danger w-100 mb-3">
-                🗑 Reset Unknown Faces
-            </a>
-
-            <a href="/reset_attendance"
-               class="btn btn-warning w-100 mb-3">
-                🔄 Reset Attendance
-            </a>
-
-            <div class="status-item">
-                Camera
-                <span class="online">
-                    ONLINE
-                </span>
-            </div>
-
-            <div class="status-item">
-                Face Detection
-                <span class="online">
-                    ACTIVE
-                </span>
-            </div>
-
-            <div class="status-item">
-                Recognition Engine
-                <span class="online">
-                    RUNNING
-                </span>
-            </div>
-
-            <div class="status-item">
-                Database
-                <span class="online">
-                    CONNECTED
-                </span>
-            </div>
-
-        </div>
-
-    </div>
-
+<div class="glass-panel mt-4">
+    <h4 class="mb-3">Attendance Controls</h4>
+    <a href="/reset_unknown" class="btn btn-danger me-2">
+        🗑 Reset Unknown Faces
+    </a>
+    <a href="/reset_attendance" class="btn btn-warning">
+        🔄 Reset Attendance
+    </a>
 </div>
 
 <!-- ATTENDANCE TABLE -->
@@ -173,8 +88,11 @@
         <thead>
             <tr>
                 <th>Name</th>
+                <th>Department</th>
+                <th>Class &amp; Section</th>
                 <th>Status</th>
                 <th>Time</th>
+                <th>Photo</th>
             </tr>
         </thead>
 
@@ -232,34 +150,6 @@
     font-size:2.5rem;
 }
 
-.camera-feed{
-    width:100%;
-    height:520px;
-    object-fit:cover;
-    border-radius:15px;
-    border:2px solid #00e5ff;
-    background:black;
-}
-
-.status-item{
-    display:flex;
-    justify-content:space-between;
-    padding:10px 0;
-    border-bottom:1px solid rgba(255,255,255,.08);
-}
-
-.online{
-    color:#00ff88;
-    font-weight:bold;
-}
-
-#attendanceList .student-card{
-    background:#0f172a;
-    padding:12px;
-    border-radius:12px;
-    margin-bottom:10px;
-}
-
 #clock{
     color:#00e5ff;
     font-weight:bold;
@@ -290,50 +180,54 @@ function loadAttendance(){
         let table =
         document.getElementById("attendanceTable");
 
-        let list =
-        document.getElementById("attendanceList");
-
         table.innerHTML = "";
-        list.innerHTML = "";
 
         data.records.forEach(row => {
 
-            let status =
-            row.name === "Unknown Person"
-            ? '<span class="badge bg-danger">Unknown</span>'
-            : '<span class="badge bg-success">Recognized</span>';
+            const tableRow = document.createElement("tr");
+            [row.name, row.department, row.class_section].forEach(value => {
+                const cell = document.createElement("td");
+                cell.textContent = value;
+                tableRow.appendChild(cell);
+            });
 
-            table.innerHTML += `
-            <tr>
-                <td>${row.name}</td>
-                <td>${status}</td>
-                <td>${row.time}</td>
-            </tr>
-            `;
+            const statusCell = document.createElement("td");
+            const statusBadge = document.createElement("span");
+            statusBadge.className = row.name === "Unknown Person"
+                ? "badge bg-danger"
+                : "badge bg-success";
+            statusBadge.textContent = row.name === "Unknown Person"
+                ? "Unknown"
+                : "Recognized";
+            statusCell.appendChild(statusBadge);
+            tableRow.appendChild(statusCell);
 
-            list.innerHTML += `
-            <div class="student-card">
+            const timeCell = document.createElement("td");
+            timeCell.textContent = row.time;
+            tableRow.appendChild(timeCell);
 
-                <div class="d-flex justify-content-between">
+            const photoCell = document.createElement("td");
+            if (row.photo_url) {
+                const link = document.createElement("a");
+                link.href = row.photo_url;
+                link.target = "_blank";
+                link.rel = "noopener";
 
-                    <strong>${row.name}</strong>
+                const image = document.createElement("img");
+                image.src = row.photo_url;
+                image.alt = "Captured unknown person";
+                image.width = 48;
+                image.height = 48;
+                image.className = "rounded object-fit-cover";
+                link.appendChild(image);
+                photoCell.appendChild(link);
+            } else {
+                photoCell.textContent = "—";
+            }
+            tableRow.appendChild(photoCell);
 
-                    <span class="badge ${
-                        row.name === "Unknown Person"
-                        ? "bg-danger"
-                        : "bg-success"
-                    }">
-                        DETECTED
-                    </span>
+            table.appendChild(tableRow);
 
-                </div>
-
-                <small class="text-secondary">
-                    ${row.time}
-                </small>
-
-            </div>
-            `;
         });
 
     });

@@ -1,29 +1,89 @@
-from flask import Flask, render_template, Response, jsonify, request, redirect, session
+from contextlib import closing
+from flask import (
+    Flask,
+    abort,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    Response,
+    send_file,
+    session,
+    url_for,
+)
 import cv2
 import sqlite3
 from datetime import datetime
+from io import BytesIO
 import pickle
 import pandas as pd
 import os
 import face_recognition
 import numpy as np
+import uuid
+import json
+import threading
+import base64
 
 app = Flask(__name__)
 app.secret_key = "attendance_secret_key"
 
 # ================= DATABASE =================
 
-conn = sqlite3.connect("attendance.db", check_same_thread=False)
-cursor = conn.cursor()
-
-cursor.execute("""
-CREATE TABLE IF NOT EXISTS attendance (
-    name TEXT,
-    time TEXT
+DATABASE_PATH = os.path.join(app.root_path, "attendance.db")
+UNKNOWN_PHOTO_DIR = os.path.join(
+    app.root_path,
+    "static",
+    "unknown_faces"
 )
-""")
 
-conn.commit()
+def get_db_connection():
+    return sqlite3.connect(DATABASE_PATH)
+
+with closing(get_db_connection()) as conn:
+    with conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS attendance (
+            name TEXT,
+            time TEXT
+        )
+        """)
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS students (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+            department TEXT NOT NULL,
+            class_section TEXT NOT NULL,
+            face_encoding TEXT NOT NULL,
+            face_image BLOB NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS registration_drafts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            face_encoding TEXT NOT NULL,
+            face_image BLOB NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+
+        columns = {
+            column[1]
+            for column in cursor.execute(
+                "PRAGMA table_info(attendance)"
+            ).fetchall()
+        }
+
+        if "photo_path" not in columns:
+            cursor.execute(
+                "ALTER TABLE attendance ADD COLUMN photo_path TEXT"
+            )
+        if "student_id" not in columns:
+            cursor.execute(
+                "ALTER TABLE attendance ADD COLUMN student_id INTEGER"
+            )
 
 # ================= LOAD MODEL =================
 
@@ -33,69 +93,187 @@ with open("trainer/encodings.pkl", "rb") as f:
 known_encodings = data["encodings"]
 known_names = data["names"]
 
-camera = cv2.VideoCapture(0,cv2.CAP_DSHOW)
+REGISTERED_FACE_SIZE = (128, 128)
+REGISTERED_FACE_THRESHOLD = 80.0
+registered_face_state = (None, {})
+
+
+def _prepare_registered_face(face_image):
+    if face_image.ndim == 3:
+        gray = cv2.cvtColor(face_image, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = face_image
+
+    gray = cv2.resize(
+        gray,
+        REGISTERED_FACE_SIZE,
+        interpolation=cv2.INTER_AREA,
+    )
+    return cv2.equalizeHist(gray)
+
+
+def _reload_registered_face_model():
+    global registered_face_state
+
+    with closing(get_db_connection()) as conn:
+        students = conn.execute("""
+        SELECT id, face_image
+        FROM students
+        ORDER BY id
+        """).fetchall()
+
+    face_images = []
+    labels = []
+    student_names = {}
+
+    for student_id, image_blob in students:
+        image = cv2.imdecode(
+            np.frombuffer(image_blob, dtype=np.uint8),
+            cv2.IMREAD_GRAYSCALE,
+        )
+        if image is None:
+            app.logger.warning(
+                "Ignoring unreadable saved face image for student id %s",
+                student_id,
+            )
+            continue
+
+        face_images.append(_prepare_registered_face(image))
+        labels.append(student_id)
+
+    if not face_images:
+        registered_face_state = (None, {})
+        return
+
+    face_module = getattr(cv2, "face", None)
+    recognizer_factory = getattr(
+        face_module,
+        "LBPHFaceRecognizer_create",
+        None,
+    )
+    if recognizer_factory is None:
+        raise RuntimeError(
+            "Registered-face recognition requires opencv-contrib-python. "
+            "Install the project requirements and restart the app."
+        )
+
+    with closing(get_db_connection()) as conn:
+        student_names = {
+            student_id: name
+            for student_id, name in conn.execute(
+                "SELECT id, name FROM students"
+            ).fetchall()
+        }
+
+    recognizer = recognizer_factory()
+    recognizer.train(
+        face_images,
+        np.asarray(labels, dtype=np.int32),
+    )
+    registered_face_state = (recognizer, student_names)
+
+
+def _recognize_registered_face(face_image):
+    recognizer, student_names = registered_face_state
+    if recognizer is None:
+        return None
+
+    label, confidence = recognizer.predict(
+        _prepare_registered_face(face_image)
+    )
+    if confidence <= REGISTERED_FACE_THRESHOLD:
+        return student_names.get(int(label))
+    return None
+
+
+_reload_registered_face_model()
+
+camera = None
+latest_camera_frame = None
+latest_camera_frame_lock = threading.Lock()
 last_name = ""
 stable_count = 0
 required_frames = 3
-camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1280 )
-camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-# Prevent duplicate unknown entries
-last_unknown_time = None
 
 # ================= ATTENDANCE =================
-def mark_attendance(name):
+def mark_attendance(name, photo_path=None):
 
-    conn = sqlite3.connect("attendance.db")
-    cursor = conn.cursor()
+    with closing(get_db_connection()) as conn:
+        with conn:
+            cursor = conn.cursor()
 
-    now = datetime.now().strftime(
-        "%Y-%m-%d %H:%M:%S"
-    )
+            now = datetime.now().strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
 
-    if name == "Unknown Person":
+            if name == "Unknown Person":
+                if photo_path is None:
+                    raise ValueError(
+                        "An unknown-person attendance record requires a photo."
+                    )
 
-        cursor.execute("""
-        SELECT *
-        FROM attendance
-        WHERE name='Unknown Person'
-        ORDER BY time DESC
-        LIMIT 1
-        """)
+                cursor.execute("""
+                INSERT INTO attendance(name, time, photo_path, student_id)
+                VALUES (?, ?, ?, NULL)
+                """, (name, now, photo_path))
+                return
 
-        last = cursor.fetchone()
-
-        if last is None:
+            student = cursor.execute(
+                "SELECT id FROM students WHERE name=?",
+                (name,)
+            ).fetchone()
+            student_id = student[0] if student else None
 
             cursor.execute("""
-            INSERT INTO attendance(name,time)
-            VALUES (?,?)
-            """, (name, now))
+            SELECT 1
+            FROM attendance
+            WHERE name=?
+            AND date(time)=date('now')
+            """, (name,))
 
-        conn.commit()
-        conn.close()
-        return
+            if cursor.fetchone() is None:
+                cursor.execute("""
+                INSERT INTO attendance(name, time, photo_path, student_id)
+                VALUES (?, ?, NULL, ?)
+                """, (name, now, student_id))
 
-    cursor.execute("""
-    SELECT *
-    FROM attendance
-    WHERE name=?
-    AND date(time)=date('now')
-    """, (name,))
 
-    if cursor.fetchone() is None:
+def capture_unknown_face(frame, face_location, source_frame):
+    top, right, bottom, left = face_location
 
-        cursor.execute("""
-        INSERT INTO attendance(name,time)
-        VALUES (?,?)
-        """, (name, now))
+    scale_x = source_frame.shape[1] / frame.shape[1]
+    scale_y = source_frame.shape[0] / frame.shape[0]
 
-        conn.commit()
+    top = int(top * scale_y)
+    right = int(right * scale_x)
+    bottom = int(bottom * scale_y)
+    left = int(left * scale_x)
 
-    conn.close()
+    padding_x = max((right - left) // 4, 10)
+    padding_y = max((bottom - top) // 4, 10)
+
+    top = max(0, top - padding_y)
+    right = min(source_frame.shape[1], right + padding_x)
+    bottom = min(source_frame.shape[0], bottom + padding_y)
+    left = max(0, left - padding_x)
+
+    face_image = source_frame[top:bottom, left:right]
+    if face_image.size == 0:
+        raise ValueError("Unable to capture the detected face.")
+
+    os.makedirs(UNKNOWN_PHOTO_DIR, exist_ok=True)
+    filename = f"unknown_{uuid.uuid4().hex}.jpg"
+    photo_path = os.path.join(UNKNOWN_PHOTO_DIR, filename)
+
+    if not cv2.imwrite(photo_path, face_image):
+        raise OSError(f"Could not save unknown-person photo: {photo_path}")
+
+    return filename
 
 # ================= VIDEO STREAM =================
-def generate_frames():
+def _generate_frames(record_attendance=True):
 
+    global latest_camera_frame
     global last_name
     global stable_count
     global last_marked_name
@@ -103,6 +281,7 @@ def generate_frames():
     stable_count = 0
     required_frames = 3
     last_marked_name = ""
+    unknown_recorded = False
 
     while True:
 
@@ -112,6 +291,10 @@ def generate_frames():
             stable_count = 0
             last_name = ""
             continue
+
+        source_frame = frame
+        with latest_camera_frame_lock:
+            latest_camera_frame = source_frame.copy()
 
         frame = cv2.resize(
             frame,
@@ -139,6 +322,7 @@ def generate_frames():
         if len(face_encodings) == 0:
             stable_count = 0
             last_name = ""
+            unknown_recorded = False
 
         for face_encoding, face_location in zip(
             face_encodings,
@@ -147,33 +331,32 @@ def generate_frames():
 
             name = "Unknown Person"
             current_name = "Unknown Person"
-
-            matches = face_recognition.compare_faces(
-                known_encodings,
-                face_encoding,
-                tolerance=0.45
+            top, right, bottom, left = face_location
+            registered_name = _recognize_registered_face(
+                frame[top:bottom, left:right]
             )
 
-            face_distances = face_recognition.face_distance(
-                known_encodings,
-                face_encoding
-            )
-
-            if len(face_distances) > 0:
-
-                best_match = np.argmin(
-                    face_distances
+            if registered_name is not None:
+                current_name = registered_name
+            else:
+                matches = face_recognition.compare_faces(
+                    known_encodings,
+                    face_encoding,
+                    tolerance=0.45
                 )
 
-                if (
-                    matches[best_match]
-                    and
-                    face_distances[best_match] < 0.45
-                ):
+                face_distances = face_recognition.face_distance(
+                    known_encodings,
+                    face_encoding
+                )
 
-                    current_name = known_names[
-                        best_match
-                    ]
+                if len(face_distances) > 0:
+                    best_match = np.argmin(face_distances)
+                    if (
+                        matches[best_match]
+                        and face_distances[best_match] < 0.45
+                    ):
+                        current_name = known_names[best_match]
 
             if current_name == last_name:
 
@@ -188,23 +371,30 @@ def generate_frames():
 
                 name = current_name
 
-                if (
-                    name != "Unknown Person"
-                    and
-                    name != last_marked_name
-                ):
+                if record_attendance:
+                    if (
+                        name != "Unknown Person"
+                        and
+                        name != last_marked_name
+                    ):
 
-                    mark_attendance(name)
-                    last_marked_name = name
+                        mark_attendance(name)
+                        last_marked_name = name
 
-                elif name == "Unknown Person":
-                    mark_attendance("Unknown Person")
+                    elif name == "Unknown Person" and not unknown_recorded:
+                        photo_path = capture_unknown_face(
+                            frame,
+                            face_location,
+                            source_frame
+                        )
+                        mark_attendance(name, photo_path)
+                        unknown_recorded = True
+                    elif name != "Unknown Person":
+                        unknown_recorded = False
 
             else:
 
                 name = "Detecting..."
-
-            top, right, bottom, left = face_location
 
             if name == "Unknown Person":
                 color = (0, 0, 255)
@@ -248,6 +438,25 @@ def generate_frames():
         )
 
 
+def generate_frames(record_attendance=True):
+    global camera
+    global latest_camera_frame
+
+    camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+    camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+    camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    with latest_camera_frame_lock:
+        latest_camera_frame = None
+
+    try:
+        yield from _generate_frames(record_attendance)
+    finally:
+        camera.release()
+        camera = None
+        with latest_camera_frame_lock:
+            latest_camera_frame = None
+
+
 
 # ================= LOGIN =================
 
@@ -278,8 +487,11 @@ def logout():
 
 # ================= HOME =================
 @app.route("/")
-@app.route("/home")
+def index():
+    return redirect(url_for("home"))
 
+
+@app.route("/home")
 def home():
     return render_template("home.html")
 # ================= DASHBOARD =================
@@ -292,54 +504,61 @@ def dashboard():
     if "user" not in session:
         return redirect("/login")
 
-    conn_dash = sqlite3.connect("attendance.db")
-    cursor_dash = conn_dash.cursor()
+    with closing(get_db_connection()) as conn_dash:
+        cursor_dash = conn_dash.cursor()
 
-    # Recent Attendance
-    cursor_dash.execute("""
-    SELECT *
-    FROM attendance
-    ORDER BY time DESC
-    """)
-    records = cursor_dash.fetchall()
+        cursor_dash.execute("""
+        SELECT a.rowid, a.name, a.time, a.photo_path,
+               COALESCE(s.department, 'Data not found'),
+               COALESCE(s.class_section, 'Data not found')
+        FROM attendance AS a
+        LEFT JOIN students AS s
+          ON s.id=a.student_id
+          OR (a.student_id IS NULL AND s.name=a.name)
+        ORDER BY a.time DESC
+        """)
+        records = cursor_dash.fetchall()
 
-    # Present Today
-    cursor_dash.execute("""
-    SELECT COUNT(DISTINCT name)
-    FROM attendance
-    WHERE name!='Unknown Person'
-    """)
-    total_attendance = cursor_dash.fetchone()[0]
+        cursor_dash.execute("""
+        SELECT COUNT(DISTINCT name)
+        FROM attendance
+        WHERE name!='Unknown Person'
+        AND date(time)=date('now')
+        """)
+        total_attendance = cursor_dash.fetchone()[0]
+
+        cursor_dash.execute("""
+        SELECT COUNT(*)
+        FROM attendance
+        WHERE name='Unknown Person'
+        """)
+        result = cursor_dash.fetchone()
+        unknown_faces = result[0] if result else 0
+
+        registered_names = {
+            row[0]
+            for row in cursor_dash.execute(
+                "SELECT name FROM students"
+            ).fetchall()
+        }
 
     # Total Students
     dataset_path = "DataSets"
 
-    if os.path.exists(dataset_path):
+    if os.path.isdir(dataset_path):
 
-        total_students = len([
+        registered_names.update(
             folder
             for folder in os.listdir(dataset_path)
             if os.path.isdir(
                 os.path.join(dataset_path, folder)
             )
-        ])
+        )
 
-    else:
-        total_students = 0
-
-    # Unknown Faces
-    cursor_dash.execute("""
-    SELECT COUNT(*)
-    FROM attendance
-    WHERE name='Unknown Person'
-    """)
-    result = cursor_dash.fetchone()
-    unknown_faces = result[0] if result else 0
+    total_students = len(registered_names)
 
     # AI Accuracy
     ai_accuracy = "90.5%"
-
-    conn_dash.close()
 
     return render_template(
         "dashboard.html",
@@ -357,13 +576,17 @@ def attendance():
     if "user" not in session:
         return redirect("/login")
 
-    cursor.execute("""
-    SELECT *
-    FROM attendance
-    ORDER BY time DESC
-    """)
-
-    records = cursor.fetchall()
+    with closing(get_db_connection()) as conn:
+        records = conn.execute("""
+        SELECT a.rowid, a.name, a.time, a.photo_path,
+               COALESCE(s.department, 'Data not found'),
+               COALESCE(s.class_section, 'Data not found')
+        FROM attendance AS a
+        LEFT JOIN students AS s
+          ON s.id=a.student_id
+          OR (a.student_id IS NULL AND s.name=a.name)
+        ORDER BY a.time DESC
+        """).fetchall()
 
     return render_template(
         "attendance.html",
@@ -371,8 +594,157 @@ def attendance():
     )
 
 
+@app.route("/unknown-photo/<int:record_id>")
+def unknown_photo(record_id):
+    if "user" not in session:
+        return redirect("/login")
+
+    with closing(get_db_connection()) as conn:
+        row = conn.execute("""
+        SELECT photo_path
+        FROM attendance
+        WHERE rowid=? AND name='Unknown Person'
+        """, (record_id,)).fetchone()
+
+    if row is None or not row[0]:
+        abort(404)
+
+    filename = row[0]
+    if os.path.basename(filename) != filename:
+        abort(404)
+
+    photo_path = os.path.join(UNKNOWN_PHOTO_DIR, filename)
+    if not os.path.isfile(photo_path):
+        abort(404)
+
+    return send_file(photo_path, mimetype="image/jpeg")
+
 
 # ================= STUDENTS PAGE =================
+
+@app.route("/register")
+def register():
+
+    if "user" not in session:
+        return redirect("/login")
+
+    return render_template("register.html")
+
+
+@app.route("/register/capture", methods=["POST"])
+def capture_registration_face():
+    if "user" not in session:
+        return jsonify({"error": "Admin login required."}), 401
+
+    with latest_camera_frame_lock:
+        frame = (
+            latest_camera_frame.copy()
+            if latest_camera_frame is not None
+            else None
+        )
+    if frame is None:
+        return jsonify({
+            "error": "The live camera is not ready. Wait for the video to load and try again."
+        }), 503
+
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    locations = face_recognition.face_locations(rgb)
+    if not locations:
+        return jsonify({
+            "error": "No clear face detected. Face the camera and try again."
+        }), 400
+
+    encodings = face_recognition.face_encodings(rgb, locations)
+    if not encodings:
+        return jsonify({
+            "error": "Could not create a face encoding. Please try again."
+        }), 400
+
+    top, right, bottom, left = locations[0]
+    face_image = frame[top:bottom, left:right]
+    encoded, buffer = cv2.imencode(".jpg", face_image)
+    if not encoded:
+        return jsonify({"error": "Could not save the captured face."}), 500
+
+    with closing(get_db_connection()) as conn:
+        with conn:
+            cursor = conn.execute("""
+            INSERT INTO registration_drafts(face_encoding, face_image)
+            VALUES (?, ?)
+            """, (
+                json.dumps(np.asarray(encodings[0], dtype=np.float64).tolist()),
+                buffer.tobytes(),
+            ))
+            draft_id = cursor.lastrowid
+
+    return jsonify({
+        "draft_id": draft_id,
+        "face_image": base64.b64encode(buffer.tobytes()).decode("ascii"),
+    }), 201
+
+
+@app.route("/register/complete", methods=["POST"])
+def complete_registration():
+    if "user" not in session:
+        return jsonify({"error": "Admin login required."}), 401
+
+    name = request.form.get("name", "").strip()
+    department = request.form.get("department", "").strip()
+    class_section = request.form.get("class_section", "").strip()
+
+    if not name or not department or not class_section:
+        return jsonify({
+            "error": "Name, department, and class with section are required."
+        }), 400
+
+    try:
+        draft_id = int(request.form.get("draft_id", ""))
+    except ValueError:
+        return jsonify({"error": "Capture a face before saving the student."}), 400
+
+    try:
+        with closing(get_db_connection()) as conn:
+            with conn:
+                draft = conn.execute("""
+                SELECT face_encoding, face_image
+                FROM registration_drafts
+                WHERE id=?
+                """, (draft_id,)).fetchone()
+
+                if draft is None:
+                    return jsonify({
+                        "error": "The saved face capture has expired. Capture it again."
+                    }), 404
+
+                cursor = conn.execute("""
+                INSERT INTO students(
+                    name, department, class_section, face_encoding, face_image
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """, (
+                    name,
+                    department,
+                    class_section,
+                    draft[0],
+                    draft[1],
+                ))
+                student_id = cursor.lastrowid
+                conn.execute(
+                    "DELETE FROM registration_drafts WHERE id=?",
+                    (draft_id,)
+                )
+    except sqlite3.IntegrityError:
+        return jsonify({
+            "error": "A student with this name is already registered."
+        }), 409
+
+    _reload_registered_face_model()
+
+    return jsonify({
+        "message": f"{name} was registered successfully.",
+        "student_id": student_id,
+    }), 201
+
 
 @app.route("/students")
 def students():
@@ -380,20 +752,37 @@ def students():
     if "user" not in session:
         return redirect("/login")
 
-    dataset_path = "DataSets"
-
-    student_list = []
+    dataset_path = os.path.join(app.root_path, "DataSets")
 
     if os.path.exists(dataset_path):
+        dataset_students = {
+            folder
+            for folder in os.listdir(dataset_path)
+            if os.path.isdir(os.path.join(dataset_path, folder))
+        }
+    else:
+        dataset_students = set()
 
-        for folder in os.listdir(dataset_path):
+    with closing(get_db_connection()) as conn:
+        registered_students = conn.execute("""
+        SELECT name, department, class_section, created_at
+        FROM students
+        ORDER BY name COLLATE NOCASE
+        """).fetchall()
 
-            if os.path.isdir(os.path.join(dataset_path, folder)):
-                student_list.append(folder)
+    registered_names = {row[0].casefold() for row in registered_students}
+    dataset_students = sorted(
+        (
+            name for name in dataset_students
+            if name.casefold() not in registered_names
+        ),
+        key=str.casefold,
+    )
 
     return render_template(
         "students.html",
-        students=student_list
+        students=registered_students,
+        dataset_students=dataset_students,
     )
 
 # ================= SETTINGS PAGE =================
@@ -412,7 +801,7 @@ def settings():
 def video():
 
     return Response(
-        generate_frames(),
+        generate_frames(record_attendance=request.args.get("mode") != "register"),
         mimetype='multipart/x-mixed-replace; boundary=frame'
     )
 
@@ -421,20 +810,31 @@ def video():
 @app.route("/api/attendance")
 def api_attendance():
 
-    cursor.execute("""
-    SELECT *
-    FROM attendance
-    ORDER BY time DESC
-    LIMIT 20
-    """)
-
-    data = cursor.fetchall()
+    with closing(get_db_connection()) as conn:
+        data = conn.execute("""
+        SELECT a.rowid, a.name, a.time, a.photo_path,
+               COALESCE(s.department, 'Data not found'),
+               COALESCE(s.class_section, 'Data not found')
+        FROM attendance AS a
+        LEFT JOIN students AS s
+          ON s.id=a.student_id
+          OR (a.student_id IS NULL AND s.name=a.name)
+        ORDER BY a.time DESC
+        LIMIT 20
+        """).fetchall()
 
     return jsonify({
         "records": [
             {
-                "name": r[0],
-                "time": r[1]
+                "name": r[1],
+                "time": r[2],
+                "department": r[4],
+                "class_section": r[5],
+                "photo_url": (
+                    url_for("unknown_photo", record_id=r[0])
+                    if r[1] == "Unknown Person" and r[3]
+                    else None
+                )
             }
             for r in data
         ]
@@ -442,38 +842,62 @@ def api_attendance():
 
 # ================= EXPORT =================
 
-from flask import send_file
-
 @app.route("/export")
 def export():
 
-    cursor.execute("SELECT * FROM attendance")
-
-    data = cursor.fetchall()
+    with closing(get_db_connection()) as conn:
+        data = conn.execute("""
+        SELECT a.name,
+               COALESCE(s.department, 'Data not found'),
+               COALESCE(s.class_section, 'Data not found'),
+               a.time
+        FROM attendance AS a
+        LEFT JOIN students AS s
+          ON s.id=a.student_id
+          OR (a.student_id IS NULL AND s.name=a.name)
+        ORDER BY a.time DESC
+        """).fetchall()
 
     df = pd.DataFrame(
         data,
-        columns=["Name", "Time"]
+        columns=["Name", "Department", "Class & Section", "Time"]
     )
 
-    file_name = "attendance.xlsx"
-
-    df.to_excel(file_name, index=False)
+    workbook = BytesIO()
+    df.to_excel(workbook, index=False)
+    workbook.seek(0)
 
     return send_file(
-        file_name,
-        as_attachment=True
+        workbook,
+        as_attachment=True,
+        download_name="attendance.xlsx",
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 # ============= Reset attendance data ================
 @app.route("/reset_unknown")
 def reset_unknown():
 
-    cursor.execute("""
-    DELETE FROM attendance
-    WHERE name='Unknown Person'
-    """)
+    with closing(get_db_connection()) as conn:
+        with conn:
+            photo_names = [
+                row[0]
+                for row in conn.execute("""
+                SELECT photo_path
+                FROM attendance
+                WHERE name='Unknown Person'
+                """).fetchall()
+                if row[0]
+            ]
+            conn.execute("""
+            DELETE FROM attendance
+            WHERE name='Unknown Person'
+            """)
 
-    conn.commit()
+    for filename in photo_names:
+        if os.path.basename(filename) == filename:
+            photo_path = os.path.join(UNKNOWN_PHOTO_DIR, filename)
+            if os.path.isfile(photo_path):
+                os.remove(photo_path)
 
     return redirect("/dashboard")
 
@@ -481,11 +905,22 @@ def reset_unknown():
 @app.route("/reset_attendance")
 def reset_attendance():
 
-    cursor.execute("""
-    DELETE FROM attendance
-    """)
+    with closing(get_db_connection()) as conn:
+        with conn:
+            photo_names = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT photo_path FROM attendance"
+                ).fetchall()
+                if row[0]
+            ]
+            conn.execute("DELETE FROM attendance")
 
-    conn.commit()
+    for filename in photo_names:
+        if os.path.basename(filename) == filename:
+            photo_path = os.path.join(UNKNOWN_PHOTO_DIR, filename)
+            if os.path.isfile(photo_path):
+                os.remove(photo_path)
 
     return redirect("/dashboard")
 # ================= RUN =================

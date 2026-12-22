@@ -10,6 +10,8 @@ Smart AI Face Recognition Attendance System is an intelligent attendance managem
 * AI-powered face recognition
 * Automatic attendance marking
 * Unknown person detection
+* Admin registration uses the same live `/video` camera stream as the home page; captured faces are added to the OpenCV LBPH recognizer immediately and saved in SQLite with student profile details
+* Students page lists every database registration with department, class/section, and registration time
 * Duplicate attendance prevention
 * Live camera monitoring
 * Attendance dashboard with statistics
@@ -58,9 +60,10 @@ Data Processing :
 3. Face Detection identifies faces.
 4. Face Recognition compares detected faces with trained encodings.
 5. Recognized student names are matched.
-6. Attendance is automatically stored in SQLite database.
-7. Dashboard displays attendance records in real time.
-8. Admin can monitor and export attendance reports.
+6. Registered face encodings and student details are stored in SQLite.
+7. Attendance records include the student's department and class/section.
+8. Dashboard displays attendance records in real time.
+9. Admin can monitor and export attendance reports.
 
 -
 

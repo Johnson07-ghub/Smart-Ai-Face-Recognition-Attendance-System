@@ -1,0 +1,140 @@
+{% extends 'base.html' %}
+
+{% block content %}
+
+<div class="container-fluid">
+    <h2 class="mb-4">Register Student</h2>
+
+    <div id="registrationMessage" class="alert alert-info" role="status">
+        Waiting for the live camera. Position one face in the frame, then capture it.
+    </div>
+
+    <div id="captureStep" class="glass-panel">
+        <img id="registrationCamera"
+             src="{{ url_for('video', mode='register') }}"
+             class="w-100 rounded"
+             alt="Live camera"
+             style="max-width:720px;background:#000;">
+        <div class="mt-3">
+            <button id="captureFace" class="btn btn-primary" type="button">
+                Capture face
+            </button>
+        </div>
+    </div>
+
+    <div id="detailsStep" class="glass-panel mt-4 d-none">
+        <h4>Student details</h4>
+        <img id="facePreview"
+             class="rounded mb-3"
+             alt="Captured student face"
+             style="display:block;max-width:240px;">
+
+        <form id="studentDetailsForm" class="row g-3">
+            <input id="draftId" name="draft_id" type="hidden">
+
+            <div class="col-md-4">
+                <label for="studentName" class="form-label">Name</label>
+                <input id="studentName" name="name" class="form-control" required>
+            </div>
+
+            <div class="col-md-4">
+                <label for="department" class="form-label">Department</label>
+                <input id="department" name="department" class="form-control" required>
+            </div>
+
+            <div class="col-md-4">
+                <label for="classSection" class="form-label">Class &amp; Section</label>
+                <input id="classSection"
+                       name="class_section"
+                       class="form-control"
+                       placeholder="e.g. 10-A"
+                       required>
+            </div>
+
+            <div class="col-12">
+                <button class="btn btn-success" type="submit">Save student</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<script>
+const registrationCamera = document.getElementById("registrationCamera");
+const captureButton = document.getElementById("captureFace");
+const message = document.getElementById("registrationMessage");
+const captureStep = document.getElementById("captureStep");
+const detailsStep = document.getElementById("detailsStep");
+const detailsForm = document.getElementById("studentDetailsForm");
+
+function showMessage(text, type = "info") {
+    message.textContent = text;
+    message.className = `alert alert-${type}`;
+}
+
+registrationCamera.addEventListener("load", () => {
+    captureButton.disabled = false;
+    showMessage("Live camera is ready. Capture one clear face.", "success");
+});
+
+registrationCamera.addEventListener("error", () => {
+    showMessage("Could not load the live camera. Check that the camera is available.", "danger");
+});
+
+captureButton.addEventListener("click", async () => {
+    captureButton.disabled = true;
+    showMessage("Checking and saving face capture...");
+
+    try {
+        const response = await fetch("/register/capture", {
+            method: "POST"
+        });
+        const result = await response.json();
+
+        if (!response.ok) {
+            throw new Error(result.error || "Face capture failed.");
+        }
+
+        document.getElementById("draftId").value = result.draft_id;
+        document.getElementById("facePreview").src =
+            `data:image/jpeg;base64,${result.face_image}`;
+        captureStep.classList.add("d-none");
+        detailsStep.classList.remove("d-none");
+        registrationCamera.removeAttribute("src");
+        showMessage("Face captured. Enter the student details to finish.", "success");
+    } catch (error) {
+        captureButton.disabled = false;
+        showMessage(error.message, "danger");
+    }
+});
+
+detailsForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    const formData = new FormData(detailsForm);
+
+    try {
+        const response = await fetch("/register/complete", {
+            method: "POST",
+            body: formData
+        });
+        const result = await response.json();
+
+        if (!response.ok) {
+            throw new Error(result.error || "Could not register student.");
+        }
+
+        detailsStep.classList.add("d-none");
+        showMessage(result.message, "success");
+        const registerAnother = document.createElement("button");
+        registerAnother.type = "button";
+        registerAnother.className = "btn btn-primary mt-3";
+        registerAnother.textContent = "Register another student";
+        registerAnother.addEventListener("click", () => window.location.reload());
+        message.insertAdjacentElement("afterend", registerAnother);
+    } catch (error) {
+        showMessage(error.message, "danger");
+    }
+});
+
+</script>
+
+{% endblock %}

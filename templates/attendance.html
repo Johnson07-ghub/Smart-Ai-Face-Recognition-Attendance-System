@@ -13,7 +13,10 @@
             <thead>
                 <tr>
                     <th>Name</th>
+                    <th>Department</th>
+                    <th>Class &amp; Section</th>
                     <th>Date & Time</th>
+                    <th>Photo</th>
                 </tr>
             </thead>
 
@@ -25,19 +28,41 @@
 
                 <td>
 
-                    {% if record[0] == "Unknown Person" %}
+                    {% if record[1] == "Unknown Person" %}
                     <span class="badge bg-danger">
-                        {{ record[0] }}
+                        {{ record[1] }}
                     </span>
                     {% else %}
                     <span class="badge bg-success">
-                        {{ record[0] }}
+                        {{ record[1] }}
                     </span>
                     {% endif %}
 
                 </td>
 
-                <td>{{ record[1] }}</td>
+                <td>{{ record[4] }}</td>
+
+                <td>{{ record[5] }}</td>
+
+                <td>{{ record[2] }}</td>
+
+                <td>
+                    {% if record[3] %}
+                    <a href="{{ url_for('unknown_photo', record_id=record[0]) }}"
+                       target="_blank"
+                       rel="noopener">
+                        <img src="{{ url_for('unknown_photo', record_id=record[0]) }}"
+                             alt="Captured unknown person"
+                             width="72"
+                             height="72"
+                             class="rounded object-fit-cover">
+                    </a>
+                    {% elif record[1] == "Unknown Person" %}
+                    <span class="text-secondary">Not captured</span>
+                    {% else %}
+                    <span class="text-secondary">—</span>
+                    {% endif %}
+                </td>
 
             </tr>
 

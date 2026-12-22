@@ -1,7 +1,7 @@
 flask
-opencv-python
-opencv-contrib-python
+opencv-contrib-python==4.11.0.86
 numpy
 pandas
+openpyxl
 pillow
 sqlalchemy
