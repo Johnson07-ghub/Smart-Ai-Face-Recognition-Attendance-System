@@ -38,7 +38,8 @@ Backend :
 
 Database :
 
-* SQLite3
+* SQLite3 for offline attendance storage
+* PostgreSQL for central attendance synchronization
 
  Artificial Intelligence & Computer Vision :
 
@@ -133,7 +134,6 @@ Password: -------
 
  📈 Future Enhancements
 
-* Cloud Database Integration
 * Email Notifications
 * Mobile Application Support
 * Multi-Camera Support
@@ -162,6 +162,17 @@ venv\Scripts\activate
  Install Dependencies
 
 pip install -r requirements.txt
+
+### Optional central PostgreSQL attendance server
+
+The app always records attendance locally in `attendance.db`. To upload records
+to a central PostgreSQL database, set `POSTGRES_DSN` to a connection string for
+the database (for example,
+`postgresql://attendance_user:password@db-host:5432/attendance`) before
+starting the app. The app creates an `attendance_records` table if needed and
+checks for unsynchronized local records every 15 seconds. Failed uploads remain
+queued locally and are retried when the database becomes reachable. Set
+`ATTENDANCE_SYNC_INTERVAL` to change the retry interval in seconds.
 
  Run Application
 

@@ -24,6 +24,7 @@ import uuid
 import json
 import threading
 import base64
+from central_sync import initialize_local_sync_schema, start_sync_worker
 
 app = Flask(__name__)
 app.secret_key = "attendance_secret_key"
@@ -84,6 +85,7 @@ with closing(get_db_connection()) as conn:
             cursor.execute(
                 "ALTER TABLE attendance ADD COLUMN student_id INTEGER"
             )
+        initialize_local_sync_schema(conn)
 
 # ================= LOAD MODEL =================
 
@@ -213,9 +215,11 @@ def mark_attendance(name, photo_path=None):
                     )
 
                 cursor.execute("""
-                INSERT INTO attendance(name, time, photo_path, student_id)
-                VALUES (?, ?, ?, NULL)
-                """, (name, now, photo_path))
+                INSERT INTO attendance(
+                    name, time, photo_path, student_id, sync_id
+                )
+                VALUES (?, ?, ?, NULL, ?)
+                """, (name, now, photo_path, str(uuid.uuid4())))
                 return
 
             student = cursor.execute(
@@ -233,9 +237,11 @@ def mark_attendance(name, photo_path=None):
 
             if cursor.fetchone() is None:
                 cursor.execute("""
-                INSERT INTO attendance(name, time, photo_path, student_id)
-                VALUES (?, ?, NULL, ?)
-                """, (name, now, student_id))
+                INSERT INTO attendance(
+                    name, time, photo_path, student_id, sync_id
+                )
+                VALUES (?, ?, NULL, ?, ?)
+                """, (name, now, student_id, str(uuid.uuid4())))
 
 
 def capture_unknown_face(frame, face_location, source_frame):
@@ -924,6 +930,8 @@ def reset_attendance():
 
     return redirect("/dashboard")
 # ================= RUN =================
+
+start_sync_worker(DATABASE_PATH)
 
 if __name__ == "__main__":
 
